@@ -1,0 +1,32 @@
+sequenceDiagram
+    actor User
+    participant API as FastAPI
+    participant Agent as agent node (LLM)
+    participant Confirm as confirm node
+    participant Tools as tools node
+    participant DB as SQLite
+
+    User->>API: POST /chat "Move AST1002 from Ravi to Priya"
+    API->>Agent: message + history
+    Agent-->>Confirm: tool call transfer_asset(AST1002, Ravi, Priya)
+    Confirm->>DB: pre-check (read-only): asset, holder, target
+    alt rule broken (retired, wrong holder, ...)
+        Confirm-->>Agent: ERROR message, no question asked
+        Agent-->>API: explanation
+        API-->>User: reply
+    else rules pass
+        Confirm-->>API: interrupt(): pause and save state
+        API-->>User: pending_actions: "Transfer AST1002 from Ravi Kumar (EMP005) to Priya Sharma (EMP006)"
+        User->>API: POST /chat/resume approve=true|false
+        alt approved
+            API->>Confirm: resume "yes"
+            Confirm->>Tools: run transfer_asset
+            Tools->>DB: re-check + UPDATE + INSERT history (one transaction)
+            Tools-->>Agent: "Transferred AST1002 ..."
+        else declined
+            API->>Confirm: resume "no"
+            Confirm-->>Agent: CANCELLED, nothing changed
+        end
+        Agent-->>API: reply
+        API-->>User: reply
+    end

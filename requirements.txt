@@ -1,0 +1,11 @@
+langchain-core==1.8.5
+langchain-groq==1.2.1
+langchain-openai==1.8.5
+langgraph==1.2.24
+fastapi==0.165.0
+uvicorn==0.55.0
+streamlit==1.67.0
+requests==2.34.2
+python-dotenv==1.2.4
+pytest==9.2.0
+httpx==0.29.0    

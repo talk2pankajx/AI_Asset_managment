@@ -1,0 +1,25 @@
+asset_code,asset_name,category,city,location_detail,status,assigned_to,purchase_date
+AST1001,Dell Latitude 5440,Laptop,Bangalore,2nd Floor,Assigned,EMP002,2023-04-12
+AST1002,Lenovo ThinkPad T14,Laptop,Bangalore,3rd Floor,Assigned,EMP005,2023-06-20
+AST1003,HP EliteBook 840,Laptop,Bangalore,3rd Floor,Available,,2024-01-15
+AST1004,Apple MacBook Air M2,Laptop,Bangalore,IT Store Room,Available,,2024-03-08
+AST1005,Dell Latitude 7440,Laptop,Bangalore,4th Floor,Assigned,EMP001,2024-02-01
+AST1006,Lenovo ThinkPad E14,Laptop,Bangalore,3rd Floor,Assigned,EMP006,2023-09-10
+AST1007,Dell Latitude 5440,Laptop,Hyderabad,1st Floor,Assigned,EMP003,2023-05-18
+AST1008,HP ProBook 450,Laptop,Hyderabad,1st Floor,Available,,2024-04-22
+AST1009,Lenovo ThinkPad T14,Laptop,Pune,2nd Floor,Assigned,EMP007,2023-08-03
+AST1010,Dell Latitude 3540,Laptop,Pune,2nd Floor,Assigned,EMP010,2024-05-14
+AST1011,HP EliteBook 840,Laptop,Chennai,Ground Floor,Assigned,EMP004,2023-07-25
+AST1012,Dell Latitude 3540,Laptop,Chennai,Ground Floor,Assigned,EMP011,2024-01-30
+AST1013,Lenovo ThinkPad E14,Laptop,Chennai,Ground Floor,Assigned,EMP012,2022-02-11
+AST1014,Dell Inspiron 3520,Laptop,Chennai,IT Store Room,Retired,,2019-06-10
+AST1015,Dell OptiPlex 7010,Desktop,Hyderabad,1st Floor,Assigned,EMP009,2023-03-14
+AST1016,HP ProDesk 400,Desktop,Hyderabad,2nd Floor,Assigned,EMP008,2022-11-05
+AST1017,Dell P2422H 24-inch,Monitor,Bangalore,3rd Floor,Assigned,EMP005,2023-06-20
+AST1018,LG 27UL500 27-inch,Monitor,Bangalore,IT Store Room,Available,,2024-02-19
+AST1019,Dell P2422H 24-inch,Monitor,Pune,2nd Floor,Available,,2023-10-09
+AST1020,Apple iPhone 14,Phone,Bangalore,4th Floor,Assigned,EMP001,2023-01-05
+AST1021,Samsung Galaxy S23,Phone,Hyderabad,1st Floor,Assigned,EMP003,2023-04-27
+AST1022,HP LaserJet Pro M404,Printer,Chennai,Ground Floor,Available,,2022-08-16
+AST1023,Canon imageCLASS MF445,Printer,Pune,2nd Floor,Available,,2023-12-01
+AST1024,Logitech MX Keys Combo,Accessory,Bangalore,3rd Floor,Assigned,EMP006,2024-06-11

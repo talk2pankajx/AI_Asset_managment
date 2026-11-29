@@ -1,0 +1,13 @@
+employee_id,name,email,department,designation,city,manager_id
+EMP001,Anil Mehta,anil.mehta@xyztech.com,Executive,Chief Executive Officer,Bangalore,
+EMP002,Sneha Iyer,sneha.iyer@xyztech.com,Engineering,Engineering Manager,Bangalore,EMP001
+EMP003,Vikram Rao,vikram.rao@xyztech.com,Operations,Operations Manager,Hyderabad,EMP001
+EMP004,Meera Nair,meera.nair@xyztech.com,HR,HR Manager,Chennai,EMP001
+EMP005,Ravi Kumar,ravi.kumar@xyztech.com,Engineering,Software Engineer,Bangalore,EMP002
+EMP006,Priya Sharma,priya.sharma@xyztech.com,Engineering,Software Engineer,Bangalore,EMP002
+EMP007,Rahul Verma,rahul.verma@xyztech.com,Engineering,QA Engineer,Pune,EMP002
+EMP008,Rahul Singh,rahul.singh@xyztech.com,Operations,Operations Executive,Hyderabad,EMP003
+EMP009,Kavya Reddy,kavya.reddy@xyztech.com,Operations,Data Analyst,Hyderabad,EMP003
+EMP010,Arjun Patel,arjun.patel@xyztech.com,Engineering,DevOps Engineer,Pune,EMP002
+EMP011,Divya Menon,divya.menon@xyztech.com,HR,HR Executive,Chennai,EMP004
+EMP012,Karthik Subramanian,karthik.subramanian@xyztech.com,Operations,Support Engineer,Chennai,EMP003

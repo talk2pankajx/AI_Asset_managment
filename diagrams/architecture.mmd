@@ -1,0 +1,20 @@
+flowchart TD
+    UI["Streamlit web UI<br/>ui.py · :8501"] -- HTTP --> API["FastAPI<br/>api.py · /chat · /chat/resume · /docs"]
+    CLI["Terminal chat<br/>cli.py --verbose"] -- direct call --> G
+    API --> G
+
+    subgraph G["LangGraph graph · agent.py"]
+        AGENT["agent<br/>LLM decides: answer or call a tool"]
+        TOOLS["tools<br/>runs the chosen tool"]
+        CONFIRM["confirm<br/>pre-check, then ask the user"]
+        AGENT -- "read tool" --> TOOLS
+        TOOLS -- result --> AGENT
+        AGENT -- "write tool" --> CONFIRM
+        CONFIRM -- approved --> TOOLS
+        CONFIRM -- "declined / refused" --> AGENT
+    end
+
+    LLM["Groq LLM<br/>fallback: OmniRoute"] <--> AGENT
+    MEM["Memory (checkpointer)<br/>messages per thread_id"] <--> G
+    TOOLS --> T["5 tools · tools.py<br/>input cleanup · plain-text results"]
+    T --> DB[("SQLite in memory · db.py<br/>built from schema.sql + data/*.csv")]

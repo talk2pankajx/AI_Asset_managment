@@ -1,0 +1,4 @@
+asset_code,from_employee_id,to_employee_id,transferred_at,note
+AST1002,,EMP005,2023-06-21 10:00:00,Initial assignment from stock
+AST1010,,EMP010,2024-05-20 14:35:00,New laptop for Arjun
+AST1009,EMP010,EMP007,2024-05-20 14:40:00,Arjun's old laptop handed to Rahul Verma

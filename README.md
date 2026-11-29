@@ -1,0 +1,333 @@
+# Asset Management Assistant
+
+An AI assistant for XYZ Technologies' IT assets. Staff chat with it to look up an asset, ask who is using it and who their manager is, find an available device, add a new asset, or transfer one between employees.
+
+An AI agent decides which tool to call for each message. Nothing is routed by hand per question type. Every change to the data needs the user's explicit approval first.
+
+| Feature | Example | What the agent does |
+|---|---|---|
+| Search by asset code | "Show details of AST1002" | `get_asset` |
+| Natural-language question | "Where is AST1002 located?" | `get_asset` |
+| Multi-step question | "Who is using AST1002, and who is that employee's manager?" | `get_asset` → `get_employee` |
+| Conversation memory | "Who is using it?" (it = the last asset discussed) | remembers the thread |
+| Recommendation | "Find an available laptop in Bangalore" | `search_assets` |
+| Add an asset | "Add a Dell laptop AST1025 in Pune" | `add_asset`, after you approve |
+| Transfer an asset | "Move AST1002 from Ravi to Priya" | `transfer_asset`, after you approve |
+
+**Stack:** Python 3.11+, LangGraph, LangChain tools, Groq (`openai/gpt-oss-120b`), SQLite, FastAPI, Streamlit.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI["Streamlit web UI<br/>ui.py · :8501"] -- HTTP --> API["FastAPI<br/>api.py · /chat · /chat/resume · /chat/{id} · /assets · /health · /docs"]
+    CLI["Terminal chat<br/>cli.py --verbose"] -- direct call --> G
+    API --> G
+
+    subgraph G["LangGraph graph · agent.py"]
+        AGENT["agent<br/>LLM decides: answer or call a tool"]
+        TOOLS["tools<br/>runs the chosen tool"]
+        CONFIRM["confirm<br/>pre-check, then ask the user"]
+        AGENT -- "read tool" --> TOOLS
+        TOOLS -- result --> AGENT
+        AGENT -- "write tool" --> CONFIRM
+        CONFIRM -- approved --> TOOLS
+        CONFIRM -- "declined / refused" --> AGENT
+    end
+
+    LLM["Groq LLM<br/>fallback: OmniRoute"] <--> AGENT
+    MEM["Memory (checkpointer)<br/>messages per thread_id"] <--> G
+    TOOLS --> T["5 tools · tools.py<br/>input cleanup · plain-text results"]
+    T --> DB[("SQLite in memory · db.py<br/>built from schema.sql + data/*.csv")]
+```
+
+All diagrams, including the compiled agent graph and the approval sequence, are in [diagrams/](diagrams/).
+
+**How a message flows:**
+
+1. The `agent` node sends the system prompt, the last 20 messages and the 5 tool descriptions to the LLM.
+2. `route_after_agent`, the only routing code in the project, reads the LLM's reply:
+   - no tool call → the reply goes to the user
+   - a read tool → `tools` runs it, then the result goes back to the `agent`
+   - `add_asset` or `transfer_asset` → `confirm` first
+3. The loop repeats until the agent can answer. A two-step question loops twice; the agent picks the second tool after reading the first result.
+
+**The confirm step.** This is code, not a prompt instruction, so the model can't skip it.
+
+- First it dry-runs the change against the business rules (unknown asset, retired asset, wrong current holder, duplicate code, ambiguous name).
+- If the change would be refused, the user is never asked; the agent explains why.
+- Otherwise LangGraph's `interrupt()` pauses the graph and shows exactly what will happen, with real names. **Yes** runs it; **no** cancels it.
+- The write re-checks the same rules inside a database transaction, in case the data changed while the user was deciding.
+
+---
+
+## Project structure
+
+```
+schema.sql              tables, CHECK constraints, foreign keys, indexes
+data/                   seed data: employees.csv, assets.csv, transfer_history.csv
+db.py                   in-memory SQLite: setup, fixed parameterised queries, transactions
+tools.py                the 5 @tool functions: input cleanup, rule pre-checks, text results
+agent.py                LLM setup + fallback, system prompt, LangGraph graph, chat()/resume()
+cli.py                  terminal chat (--verbose prints every tool call and result)
+api.py                  FastAPI server: /chat, /chat/resume, /chat/{id}, /assets, /health, /docs
+ui.py                   Streamlit chat UI: persistent history, saved chats, tool-result sync
+chat_history.db         local SQLite storing all conversation history (auto-created, gitignored)
+eval.py                 runs 16 scenarios on the real model and scores tool choice
+tests/                  34 pytest tests with a scripted fake LLM (graph, API, fallback)
+requirements.txt        pinned versions
+```
+
+---
+
+## Setup
+
+**Requirements:** Python 3.11 or newer, and a free Groq API key from <https://console.groq.com/keys>. These commands are for Windows PowerShell.
+
+```powershell
+python -m venv .venv
+```
+
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+```powershell
+pip install -r requirements.txt
+```
+
+Create a file named `.env` in the project folder:
+
+```ini
+# Which model provider to use: groq | ollama
+LLM_PROVIDER=groq
+GROQ_API_KEY=your-groq-key
+GROQ_MODEL=openai/gpt-oss-120b
+
+# Optional fallback when Groq is rate-limited or down (OmniRoute, OpenAI-compatible).
+# Leave the key empty to turn it off.
+OMNIROUTE_API_KEY=
+OMNIROUTE_BASE_URL=http://localhost:20128/v1
+OMNIROUTE_MODEL=free-chat
+
+# Optional: keep data between restarts by naming a file (default: in memory)
+# ASSETS_DB=assets.db
+
+# Optional: change where the UI saves chat history (default: chat_history.db next to ui.py)
+# CHAT_HISTORY_DB=chat_history.db
+```
+
+`.env` is listed in `.gitignore`. Never commit it.
+
+> **Model choice:** `openai/gpt-oss-120b` on Groq's free tier handles tool calls reliably. Smaller free-tier models (e.g. `qwen/qwen3.8-27b`) may interpret prompts like "Add a Dell laptop" without calling `add_asset`. If you hit Groq's daily token limit, configure `OMNIROUTE_API_KEY` as a fallback or wait for the limit to reset.
+
+There is no separate database step. The database is built in memory from `schema.sql` and `data/*.csv` the first time it's used.
+
+---
+
+## Running it
+
+### Terminal chat
+
+```powershell
+.venv\Scripts\Activate.ps1
+python cli.py --verbose
+```
+
+`--verbose` prints each tool call the agent makes and what the tool returned. Type `new` for a fresh conversation, `exit` to quit. Changes ask `Proceed? [y/n]`. The CLI talks directly to the agent — no API server needed.
+
+### Web UI (Streamlit)
+
+Requires two terminals, both from the project folder:
+
+**Terminal 1 — API backend:**
+```powershell
+.venv\Scripts\Activate.ps1
+uvicorn api:app --port 8000
+```
+
+**Terminal 2 — Streamlit UI:**
+```powershell
+.venv\Scripts\Activate.ps1
+streamlit run ui.py --server.address localhost
+```
+
+Open <http://localhost:8501>. The API must be running first. `--server.address localhost` matters: without it, Streamlit listens on every network interface, so anyone on your network could open the UI and approve transfers.
+
+**UI features:**
+- Your message appears on screen immediately when you send it, before the agent replies.
+- Chat history is saved to `chat_history.db` and restored on page reload — conversations survive completed tasks and browser refreshes.
+- Sidebar lists all saved chats; click to switch between them or `✕` to delete.
+- The **Tools used** expander shows each tool call with its result (populated after **Approve** / **Cancel**).
+- The chat input is disabled while an **Approve / Cancel** confirmation is pending.
+
+Interactive API docs are at <http://localhost:8000/docs>.
+
+---
+
+## API
+
+| Method | Path | Body / Params | Purpose |
+|---|---|---|---|
+| POST | `/chat` | `{"message": str, "thread_id": str \| null}` | Send a message. Leave `thread_id` empty to start a conversation; send the returned one back to continue it. |
+| POST | `/chat/resume` | `{"thread_id": str, "approve": bool}` | Approve or cancel a pending change. |
+| GET | `/chat/{thread_id}` | | Read the full saved conversation: messages, tool steps, pending confirmation. |
+| GET | `/assets` | `category`, `city`, `status`, `limit` | List assets with optional filters; also returns all cities. |
+| GET | `/health` | | Model, fallback and row counts. |
+| GET | `/docs` | | Interactive documentation (OpenAPI). |
+
+**Response** (both POST endpoints):
+
+```json
+{
+  "thread_id": "3f9c...",
+  "reply": "AST1002 is a Lenovo ThinkPad T14 on the 3rd Floor in Bangalore, assigned to Ravi Kumar (EMP005).",
+  "pending_actions": null,
+  "tool_steps": [
+    {"tool": "get_asset", "args": {"asset_code": "AST1002"}, "result": "AST1002: Lenovo ThinkPad T14 (Laptop)\n..."}
+  ]
+}
+```
+
+**A change takes two calls:**
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/chat -ContentType 'application/json' -Body '{"message": "Move AST1002 from Ravi to Priya"}'
+```
+
+This returns `"reply": null` and `"pending_actions": ["Transfer AST1002 (Lenovo ThinkPad T14) from Ravi Kumar (EMP005) to Priya Sharma (EMP006)"]`. Nothing has changed yet. Then:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/chat/resume -ContentType 'application/json' -Body '{"thread_id": "<thread_id from the first response>", "approve": true}'
+```
+
+| Status | When |
+|---|---|
+| 200 | OK |
+| 409 | `/chat/resume` called with no change waiting on that thread |
+| 422 | Invalid body, e.g. an empty message |
+| 502 | The model provider failed (rate limit, bad key, network); `detail` says which |
+
+---
+
+## Database
+
+```mermaid
+erDiagram
+    EMPLOYEES ||--o{ EMPLOYEES : "manager_id"
+    EMPLOYEES ||--o{ ASSETS : "assigned_to"
+    ASSETS ||--o{ TRANSFER_HISTORY : "asset_code"
+    EMPLOYEES ||--o{ TRANSFER_HISTORY : "from / to"
+    EMPLOYEES {
+        text employee_id PK
+        text name
+        text email
+        text department
+        text designation
+        text city
+        text manager_id FK "NULL = top of org"
+    }
+    ASSETS {
+        text asset_code PK "AST + 4 digits"
+        text asset_name
+        text category "Laptop, Desktop, Monitor, Phone, Printer, Accessory"
+        text city
+        text location_detail "e.g. 3rd Floor"
+        text status "Available, Assigned, Retired"
+        text assigned_to FK
+        text purchase_date "YYYY-MM-DD"
+    }
+    TRANSFER_HISTORY {
+        int id PK
+        text asset_code FK
+        text from_employee_id FK "NULL = from stock"
+        text to_employee_id FK
+        text transferred_at
+        text note
+    }
+```
+
+**Design choices:**
+
+- **Manager lookup:** `manager_id` points back into `employees`, so "who is their manager" is a second simple lookup.
+- **IDs, not names:** assets store the employee's ID, so two people with the same name never get mixed up. Tool results still show the name.
+- **The database enforces its own rules:**
+  - `CHECK` constraints reject malformed codes and unknown categories or statuses.
+  - `CHECK ((status = 'Assigned') = (assigned_to IS NOT NULL))` keeps status and owner consistent.
+  - Foreign keys reject unknown employees.
+- **Matching:** `COLLATE NOCASE` makes lookups case-insensitive. Synonyms such as "notebook" → Laptop and "Bengaluru" → Bangalore are mapped in `tools.py`.
+- **Transfers:** the `UPDATE` and the history `INSERT` run in one transaction, so a transfer either happens completely or not at all.
+- **No SQL from the LLM:** it never writes SQL. Every query is a fixed, parameterised function in `db.py`.
+
+**Sample data:** 12 employees and 24 assets in Bangalore, Hyderabad, Pune and Chennai. It includes deliberate edge cases:
+- two employees called Rahul
+- a CEO with no manager
+- one retired laptop (AST1014)
+- no available laptops in Chennai
+
+---
+
+## Edge cases handled
+
+| Situation | Behaviour |
+|---|---|
+| Unknown asset code | "No asset found with code AST9999"; nothing invented |
+| Messy input (`ast 1002`, `notebook`, `Bengaluru`) | Cleaned up in the tool |
+| Unassigned asset + "who is the manager?" | Stops after step 1 and explains |
+| "it" with no earlier context | Asks which asset |
+| No search match | Says so and suggests other cities or categories, taken from real data |
+| Duplicate name ("Rahul") | Lists both people and asks which one |
+| Missing details ("Add a new monitor") | Asks for name and city; never guesses |
+| Duplicate code, retired asset, wrong current holder | Refused by the pre-check, so no confirmation is shown |
+| Data changed while the user was deciding | The write re-checks and refuses |
+| User declines | "Nothing was changed" |
+| Off-topic question | Polite redirect |
+| Agent loops | Stopped after 10 graph steps, and the conversation stays usable |
+| Groq rate limit | Falls back to OmniRoute if configured, otherwise waits and retries |
+
+---
+
+## Testing and evaluation
+
+**Unit tests (34).** These use a scripted fake LLM, so they need no API key, cost nothing and give the same result every run.
+
+```powershell
+pytest tests -q
+```
+
+They cover:
+- every path through the graph: read, multi-step, approve, cancel, pre-check refusals, a change made while the user is deciding, the loop limit, memory per thread, message trimming
+- the API endpoints and their error codes (including `GET /chat/{id}` and `GET /assets`)
+- the rate-limit fallback
+
+**Evaluation on the real model (16 scenarios).**
+
+```powershell
+python eval.py --pause 10
+```
+
+LLM wording differs between runs, so `eval.py` doesn't compare text. It checks:
+- which tools were called, and in what order
+- whether a confirmation appeared
+- what changed in the database
+- a few key facts in the reply
+
+Options: `--only F3 E2` runs selected cases, and `--model <name>` compares another model.
+
+Result with `openai/gpt-oss-120b` on Groq: **16/16 passed**. The eval earned its place. In an early run with a smaller model, the agent answered "Add AST1025" by claiming, with no tool call, that the code was already taken by Priya Sharma. None of that was true. A system-prompt rule fixed it ("only a tool result can tell you what is in the data; calling the tool is always safe"), and the eval confirmed the fix.
+
+---
+
+## Known limitations
+
+- **Asset data resets on restart.** The SQLite asset DB lives in memory by default; set `ASSETS_DB=<file>` to persist it. Chat history (UI only) is always saved to `chat_history.db`.
+- **Agent memory resets on restart.** LangGraph's `InMemorySaver` checkpointer is lost when the API process stops. For production use a database-backed checkpointer.
+- **Single API process.** A paused confirmation lives in that server's memory, so `/chat` and `/chat/resume` must reach the same process.
+- **Groq free-tier rate limit.** The free tier has a daily token cap. If you hit it, configure `OMNIROUTE_API_KEY` for a fallback, or switch to a Groq paid plan. `openai/gpt-oss-20b` is a smaller alternative if the 120b model exhausts your quota faster.
+- **No authentication or roles.** Anyone who can reach the API or UI can approve changes. A real deployment needs login, plus a permission check on `/chat/resume`.
+- **The OmniRoute fallback** is unit-tested with a simulated rate limit. A live check confirmed that `free-chat` makes correct tool calls (it was served by `openai/gpt-oss-120b`). The combo can route to different models, though, so answers may vary in style after a switch.
+- **Partial name matching.** It finds every employee whose name contains the text, so a short fragment can match several people; the agent then asks which one.
+#   A I _ A s s e t _ m a n a g m e n t  
+ 

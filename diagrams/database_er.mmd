@@ -1,0 +1,32 @@
+erDiagram
+    EMPLOYEES ||--o{ EMPLOYEES : "manager_id"
+    EMPLOYEES ||--o{ ASSETS : "assigned_to"
+    ASSETS ||--o{ TRANSFER_HISTORY : "asset_code"
+    EMPLOYEES ||--o{ TRANSFER_HISTORY : "from / to"
+    EMPLOYEES {
+        text employee_id PK
+        text name
+        text email
+        text department
+        text designation
+        text city
+        text manager_id FK "NULL = top of org"
+    }
+    ASSETS {
+        text asset_code PK "AST + 4 digits"
+        text asset_name
+        text category "Laptop, Desktop, Monitor, Phone, Printer, Accessory"
+        text city
+        text location_detail "e.g. 3rd Floor"
+        text status "Available, Assigned, Retired"
+        text assigned_to FK
+        text purchase_date "YYYY-MM-DD"
+    }
+    TRANSFER_HISTORY {
+        int id PK
+        text asset_code FK
+        text from_employee_id FK "NULL = from stock"
+        text to_employee_id FK
+        text transferred_at
+        text note
+    }
