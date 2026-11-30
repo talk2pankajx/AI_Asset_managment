@@ -161,6 +161,13 @@ def list_assets(category: str | None = None, city: str | None = None,
     }
 
 
+@app.get("/tables", summary="Every row of every table")
+def tables() -> dict:
+    """Assets, employees and transfer history in one consistent snapshot.
+    The UI polls this to show changes as they happen."""
+    return db.all_tables()
+
+
 @app.get("/health", summary="Is the service up?")
 def health() -> dict:
     """Which model is configured and how much data is loaded."""

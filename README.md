@@ -142,6 +142,9 @@ Open <http://localhost:8501>. Interactive API docs are at <http://localhost:8000
 
 **UI features:**
 
+- **Live tables next to the chat:** all assets, employees and transfer history, re-read every 2 seconds. When the assistant makes a change, the row moves to the top, changed cells turn amber, new rows turn green (for 30 seconds), and a notification pops up. Changes made in another tab or through the API appear too.
+- **Live changes** tab: a log of what changed while the page has been open. Assets can be searched and filtered by category, city and status.
+- The tables keep refreshing while the agent is thinking, so a change shows as soon as it is saved, before the reply arrives.
 - Your message appears on screen immediately when you send it, before the agent replies.
 - Chat history is saved to `chat_history.db` and restored on page reload; conversations survive completed tasks and browser refreshes.
 - The sidebar lists all saved chats; click to switch between them or `✕` to delete.
@@ -160,6 +163,7 @@ Open <http://localhost:8501>. Interactive API docs are at <http://localhost:8000
 | POST | `/chat/resume` | `{"thread_id": str, "approve": bool}` | Approve or cancel a pending change. |
 | GET | `/chat/{thread_id}` | | Read the full saved conversation: messages, tool steps, pending confirmation. |
 | GET | `/assets` | `category`, `city`, `status`, `limit` | List assets with optional filters; also returns all cities. |
+| GET | `/tables` | | Every row of every table in one consistent snapshot (the UI polls this). |
 | GET | `/health` | | Model, fallback and row counts. |
 | GET | `/docs` | | Interactive documentation (OpenAPI). |
 
@@ -211,7 +215,7 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/chat/resume -ContentTy
 
 ```mermaid
 flowchart TD
-    UI["Streamlit web UI<br/>ui.py · :8501"] -- HTTP --> API["FastAPI<br/>api.py · /chat · /chat/resume · /chat/{id} · /assets · /health · /docs"]
+    UI["Streamlit web UI<br/>ui.py · :8501"] -- HTTP --> API["FastAPI<br/>api.py · /chat · /chat/resume · /chat/{id} · /assets · /tables · /health · /docs"]
     CLI["Terminal chat<br/>cli.py --verbose"] -- direct call --> G
     API --> G
 
@@ -323,10 +327,11 @@ db.py                   in-memory SQLite: setup, fixed parameterised queries, tr
 tools.py                the 5 @tool functions: input cleanup, rule pre-checks, text results
 agent.py                LLM setup + fallback, system prompt, LangGraph graph, chat()/resume()
 cli.py                  terminal chat (--verbose prints every tool call and result)
-api.py                  FastAPI server: /chat, /chat/resume, /chat/{id}, /assets, /health, /docs
-ui.py                   Streamlit chat UI: persistent history, saved chats, tool-result sync
+api.py                  FastAPI server: /chat, /chat/resume, /chat/{id}, /assets, /tables, /health, /docs
+ui.py                   Streamlit UI: chat with saved history, beside live tables of the database
+live_tables.py          finds what changed between two /tables snapshots (used by ui.py)
 eval.py                 runs 16 scenarios on the real model and scores tool choice
-tests/                  34 pytest tests with a scripted fake LLM (graph, API, fallback)
+tests/                  41 pytest tests with a scripted fake LLM (graph, API, fallback, live tables)
 diagrams/               Mermaid sources and PNGs for the architecture, graph, confirm flow and ER diagram
 requirements.txt        pinned versions
 chat_history.db         local SQLite storing UI conversation history (auto-created, gitignored)
@@ -356,7 +361,7 @@ chat_history.db         local SQLite storing UI conversation history (auto-creat
 
 ## Testing and evaluation
 
-### Unit tests (34)
+### Unit tests (41)
 
 These use a scripted fake LLM, so they need no API key, cost nothing and give the same result every run.
 
@@ -367,8 +372,9 @@ pytest tests -q
 They cover:
 
 - every path through the graph: read, multi-step, approve, cancel, pre-check refusals, a change made while the user is deciding, the loop limit, memory per thread, message trimming
-- the API endpoints and their error codes (including `GET /chat/{id}` and `GET /assets`)
+- the API endpoints and their error codes (including `GET /chat/{id}`, `GET /assets` and `GET /tables`)
 - the rate-limit fallback
+- change detection for the live tables
 
 ### Evaluation on the real model (16 scenarios)
 

@@ -336,3 +336,27 @@ def list_cities() -> list[str]:
     """Every city that has at least one asset, e.g. ['Bangalore', 'Chennai', ...]."""
     with _reading() as conn:
         return [r[0] for r in conn.execute("SELECT DISTINCT city FROM assets ORDER BY city")]
+
+
+def all_tables() -> dict[str, list[dict]]:
+    """Every row of every table, for the UI's live view.
+
+    Read under one lock, so the three tables always agree with each other: you never
+    see an asset that has moved without its transfer_history row (or the reverse).
+    """
+    with _reading() as conn:
+        rows = lambda sql: [dict(r) for r in conn.execute(sql)]
+        return {
+            "assets": rows(ASSET_SELECT + " ORDER BY a.asset_code"),
+            "employees": rows(EMPLOYEE_SELECT + " ORDER BY e.employee_id"),
+            "transfer_history": rows("""
+                SELECT h.id, h.asset_code, a.asset_name,
+                       h.from_employee_id, f.name AS from_name,
+                       h.to_employee_id, t.name AS to_name,
+                       h.transferred_at, h.note
+                FROM transfer_history h
+                JOIN assets a ON a.asset_code = h.asset_code
+                LEFT JOIN employees f ON f.employee_id = h.from_employee_id
+                JOIN employees t ON t.employee_id = h.to_employee_id
+                ORDER BY h.id DESC"""),
+        }

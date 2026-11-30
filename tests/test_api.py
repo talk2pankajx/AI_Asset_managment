@@ -118,3 +118,26 @@ def test_list_assets_with_filters(client_with):
     assert len(body["assets"]) == 2
     assert {a["asset_code"] for a in body["assets"]} == {"AST1003", "AST1004"}
     assert "Bangalore" in body["cities"]
+
+
+def test_tables_shows_a_change_only_after_approval(client_with):
+    c = client_with(TRANSFER, AIMessage("Done."))
+    asset = lambda t: next(a for a in t["assets"] if a["asset_code"] == "AST1002")
+
+    before = c.get("/tables").json()
+    assert {k: len(v) for k, v in before.items()} == {"assets": 24, "employees": 12, "transfer_history": 3}
+
+    tid = c.post("/chat", json={"message": "Move AST1002 from Ravi to Priya"}).json()["thread_id"]
+    assert c.get("/tables").json() == before                    # waiting for approval: nothing moved
+
+    c.post("/chat/resume", json={"thread_id": tid, "approve": True})
+    after = c.get("/tables").json()
+    assert asset(after)["assigned_to_name"] == "Priya Sharma"
+    newest = after["transfer_history"][0]                       # newest first
+    assert (newest["asset_code"], newest["from_name"], newest["to_name"]) == ("AST1002", "Ravi Kumar", "Priya Sharma")
+
+
+def test_tables_history_from_stock_has_no_from_name(client_with):
+    history = client_with().get("/tables").json()["transfer_history"]
+    first = next(h for h in history if h["asset_code"] == "AST1002")
+    assert first["from_employee_id"] is None and first["from_name"] is None and first["to_name"] == "Ravi Kumar"
