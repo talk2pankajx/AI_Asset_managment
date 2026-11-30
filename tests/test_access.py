@@ -119,7 +119,7 @@ def test_password_blocks_the_page_and_every_api_call(calls, monkeypatch):
 
     at.text_input[0].input("open-sesame")
     at.button[0].click().run()
-    assert not at.exception and len(at.dataframe) >= 1
+    assert not at.exception and at.title[0].value == "What do you need?"
 
 
 def test_ui_sends_the_token(calls, monkeypatch):
@@ -187,6 +187,7 @@ def test_embedded_api_serves_the_ui_and_stays_protected(embedded, monkeypatch):
     at.button[0].click().run()
 
     assert not at.exception and not at.error
+    at.toggle(key="show_register").set_value(True).run()
     assert len(at.dataframe[0].value) == 24                    # real data through the real API
     tables = next(u for u in urls if u.endswith("/tables"))
     token = os.environ["API_TOKEN"]

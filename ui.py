@@ -1,7 +1,8 @@
 """Streamlit web UI for the Asset Management Assistant. It is a client of api.py.
 
-Left: the chat. Right: every table in the database, refreshed every couple of seconds,
-with the cells that just changed highlighted.
+The conversation is the page. Assets mentioned in an answer appear under it as live cards.
+The sidebar shows the whole register as a barcode; a switch opens every table beside the chat.
+Data is re-read every couple of seconds and whatever just changed is highlighted.
 
 Run (two terminals):
     uvicorn api:app --port 8000
@@ -21,6 +22,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sqlite3
@@ -71,26 +73,34 @@ EXAMPLES = [
     "Add a Dell laptop AST1025 in Pune",
 ]
 
+AVATAR = ":material/barcode_scanner:"
 # Status colours read on both the light and the dark theme. Amber is used for changes only.
 INK = {"Assigned": "#5B7BE0", "Available": "#2FA36B", "Retired": "#8A96A6"}
 CHANGED = "#F2A900"
 REFRESH_SECONDS = 2     # how often the tables are re-read
 HIGHLIGHT_SECONDS = 30  # how long a changed cell stays highlighted
-PANEL_HEIGHT = 430      # chat; the tables beside it come to about the same height
-TABLE_HEIGHT = 300
+TABLE_HEIGHT = 420
+MAX_CARDS = 6           # asset cards under an answer
 
-st.set_page_config(page_title="XYZ equipment register", page_icon=":material/barcode:", layout="wide")
+st.set_page_config(page_title="Asset Assistant", page_icon=":material/barcode:",
+                   layout="wide" if st.session_state.get("show_register") else "centered")
 
 st.html(f"""<style>
-  .block-container {{ padding-top: 3.25rem; padding-bottom: 1.5rem; }}
-  h1 {{ font-size: 1.9rem !important; padding: 0 0 .75rem !important; }}
-  .register {{ display: flex; flex-wrap: wrap; gap: .75rem 2rem; align-items: flex-end; }}
-  .register .city {{ flex: var(--n) 1 calc(var(--n) * 9px); display: flex; flex-direction: column; gap: .35rem; }}
-  .register .bars {{ display: flex; gap: 6px; align-items: flex-end; height: 72px; }}
-  .register .bar {{ flex: 1 1 4px; max-width: 14px; height: 100%; background: var(--ink); }}
+  .block-container {{ padding-top: 4.75rem; padding-bottom: 1rem; }}
+  [class*="st-key-said_"] {{ background: rgba(91, 123, 224, .16); border-radius: 14px 14px 2px 14px; padding: .6rem 1rem; max-width: min(34rem, 100%); }}
+  .cards {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: .6rem; }}
+  .card {{ border: 1px solid rgba(138, 150, 166, .45); border-left: 7px solid var(--ink); padding: .6rem .8rem; line-height: 1.4; }}
+  .card.available {{ border-left-style: double; }}
+  .card.changed {{ border-color: {CHANGED}; box-shadow: 0 0 0 1px {CHANGED}; }}
+  .card b {{ font-weight: 600; }}
+  .card div {{ font-size: .9rem; overflow-wrap: anywhere; }}
+  .register {{ display: grid; grid-template-columns: 1fr 1fr; gap: .9rem 1.25rem; }}
+  .register .city {{ display: flex; flex-direction: column; gap: .3rem; }}
+  .register .bars {{ display: flex; gap: 4px; align-items: flex-end; height: 40px; }}
+  .register .bar {{ flex: 1 1 3px; max-width: 8px; height: 100%; background: var(--ink); }}
   .register .bar.available {{ background: none; border: 2px solid var(--ink); box-sizing: border-box; }}
   .register .bar.retired {{ height: 45%; }}
-  .register .bar.changed {{ background: {CHANGED}; border-color: {CHANGED}; outline: 2px solid {CHANGED}; outline-offset: 2px; }}
+  .register .bar.changed {{ background: {CHANGED}; border-color: {CHANGED}; outline: 2px solid {CHANGED}; outline-offset: 1px; }}
   .register .name {{ font-size: .85rem; }}
   .legend {{ display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin-top: .75rem; font-size: .9rem; }}
   .legend span::before {{ content: ""; display: inline-block; width: 7px; height: 13px; margin-right: .5rem;
@@ -121,8 +131,8 @@ def require_sign_in() -> None:
     if st.session_state.get("signed_in"):
         return
     with st.container(width=420):
-        st.title("XYZ equipment register")
-        st.write("Look up, assign and transfer the company's IT equipment.")
+        st.title("Asset Assistant")
+        st.write("Ask about XYZ Technologies' IT equipment, or have it assigned and transferred.")
         with st.form("sign_in"):
             given = st.text_input("Password", type="password")
             submitted = st.form_submit_button("Sign in", type="primary")
@@ -138,7 +148,7 @@ def require_sign_in() -> None:
 require_sign_in()
 
 
-@st.cache_resource(show_spinner="Starting the register...")
+@st.cache_resource(show_spinner="Starting the assistant...")
 def start_embedded_api() -> tuple[str, str]:
     """Run api.py inside this process, once for all visitors. Returns (url, token).
     It listens on 127.0.0.1 only, on a free port, and still requires the token."""
@@ -359,7 +369,8 @@ def _request(path: str, payload: dict) -> dict:
 def start_job(path: str, payload: dict, label: str) -> None:
     """Send a request in the background. The script run ends at once, so the tables keep
     refreshing while the agent works; wait_for_reply() picks the answer up."""
-    job = {"path": path, "label": label, "outcome": None}
+    known = sum(len(i["tools"]) for i in st.session_state.history if i["role"] == "tools")
+    job = {"path": path, "label": label, "outcome": None, "known_steps": known, "steps": []}
 
     def work() -> None:
         job["outcome"] = _request(path, payload)
@@ -474,8 +485,10 @@ def send(message: str) -> None:
     """Show the user's message straight away and ask the agent in the background."""
     st.session_state.error = None
     st.session_state.history.append({"role": "user", "content": message, "tools": []})
+    if st.session_state.thread_id is None:
+        st.session_state.thread_id = uuid.uuid4().hex
     save_current_conversation()
-    start_job("/chat", {"message": message, "thread_id": st.session_state.thread_id}, "Thinking...")
+    start_job("/chat", {"message": message, "thread_id": st.session_state.thread_id}, "Working on it...")
 
 
 def answer_pending(approve: bool) -> None:
@@ -499,16 +512,34 @@ def finish_job(job: dict) -> None:
     handle(response)
 
 
-@st.fragment(run_every=0.5)
+def step_label(step: dict) -> str:
+    """What the assistant is doing, in plain words."""
+    args = {k: v for k, v in step["args"].items() if v}
+    if step["tool"] == "get_asset":
+        return f"Looking up {args.get('asset_code', 'an asset')}"
+    if step["tool"] == "get_employee":
+        return f"Looking up {args.get('employee', 'a person')}"
+    if step["tool"] == "search_assets":
+        wanted = " ".join(str(args[k]).lower() for k in ("status", "category") if k in args) or "equipment"
+        return f"Searching for {wanted}" + (f" in {args['city']}" if "city" in args else "")
+    return "Checking the change" if step["result"] is None else "Change recorded"
+
+
+@st.fragment(run_every=0.7)
 def wait_for_reply() -> None:
-    """Only drawn while a job is running: checks every half second whether it finished."""
+    """Only drawn while a job is running: shows each step as it happens, then the answer."""
     job = st.session_state.job
     if job is None or job["outcome"] is not None:
         if job is not None:
             finish_job(job)
         st.rerun()
-    with st.chat_message("assistant", avatar=":material/barcode_scanner:"):
+    with st.chat_message("assistant", avatar=AVATAR):
+        for line in job["steps"]:
+            st.markdown(f":small[{line}]")
         st.write(job["label"])
+    if job["path"] == "/chat":  # drawn first, fetched after: a slow fetch never hides the progress
+        state = get(f"/chat/{st.session_state.thread_id}")
+        job["steps"] = [step_label(s) for s in (state or {}).get("tool_steps", [])[job["known_steps"]:]]
 
 
 # ---------------------------------------------------------------------------
@@ -517,8 +548,8 @@ def wait_for_reply() -> None:
 
 # Columns shown per table: {database column: heading}
 COLUMNS = {
-    "assets": {"asset_code": "Code", "asset_name": "Asset", "status": "Status",
-               "assigned_to_name": "Held by", "assigned_to": "Employee ID", "category": "Category",
+    "assets": {"asset_code": "Code", "asset_name": "Asset", "assigned_to_name": "Held by", "status": "Status",
+               "assigned_to": "Employee ID", "category": "Category",
                "city": "City", "location_detail": "Location", "purchase_date": "Purchased"},
     "employees": {"employee_id": "ID", "name": "Name", "designation": "Role", "department": "Department",
                   "city": "City", "manager_name": "Manager", "email": "Email"},
@@ -569,7 +600,8 @@ def draw_table(table: str, rows: list[dict]) -> None:
 
 
 def asset_filters(assets: list[dict]) -> list[dict]:
-    text_col, cat_col, city_col, status_col = st.columns([2, 1, 1, 1])
+    text_col = st.container()
+    cat_col, city_col, status_col = st.columns(3)
     text = text_col.text_input("Search", placeholder="Code, name or person", key="f_text").strip().lower()
     category = cat_col.selectbox("Category", ["All"] + sorted({a["category"] for a in assets}), key="f_category")
     city = city_col.selectbox("City", ["All"] + sorted({a["city"] for a in assets}), key="f_city")
@@ -604,9 +636,65 @@ def draw_register(assets: list[dict]) -> None:
             f'<div class="legend">{legend}</div>')
 
 
+def mentioned_assets() -> list[str]:
+    """Asset codes the latest exchange is about: named in the pending change or the reply,
+    otherwise found by the assistant's lookups."""
+    tools_text, reply = "", ""
+    for item in reversed(st.session_state.history):
+        if item["role"] == "user":
+            break
+        if item["role"] == "assistant":
+            reply = item["content"] + " " + reply
+        else:
+            tools_text += " ".join(step["result"] or "" for step in item["tools"])
+    said = " ".join(st.session_state.pending or []) + " " + reply
+    codes = re.findall(r"\bAST\d{4}\b", said) or re.findall(r"\bAST\d{4}\b", tools_text)
+    real = {a["asset_code"] for a in (st.session_state.snapshot or {}).get("assets", [])}
+    return [c for c in dict.fromkeys(codes) if c in real]
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def live_cards(codes: list[str]) -> None:
+    """The assets an answer is about, as they are right now."""
+    by_code = {a["asset_code"]: a for a in st.session_state.snapshot["assets"]}
+    cards = []
+    for code in codes[:MAX_CARDS]:
+        a = by_code.get(code)
+        if a is None:
+            continue
+        hit = st.session_state.highlights.get(("assets", code))
+        holder = f"With {a['assigned_to_name']}" if a["assigned_to_name"] else a["status"]
+        if hit and "assigned_to_name" in hit["fields"]:
+            holder += f", was {hit['fields']['assigned_to_name'][0] or 'in stock'}"
+        place = ", ".join(x for x in (a["location_detail"], a["city"]) if x)
+        e = html.escape
+        cards.append(f'<div class="card {a["status"].lower()}{" changed" if hit else ""}" style="--ink:{INK[a["status"]]}">'
+                     f'<b>{e(code)}</b> {e(a["asset_name"])}<div>{e(holder)}</div><div>{e(place)}</div></div>')
+    st.html(f'<div class="cards">{"".join(cards)}</div>')
+    if len(codes) > MAX_CARDS:
+        st.caption(f"{len(codes) - MAX_CARDS} more in the full register.")
+
+
+def next_questions(codes: list[str]) -> list[str]:
+    """Sensible follow-ups when an answer is about one asset."""
+    if len(codes) != 1:
+        return []
+    a = next(x for x in st.session_state.snapshot["assets"] if x["asset_code"] == codes[0])
+    asked = {i["content"] for i in st.session_state.history if i["role"] == "user"}
+    ideas = [f"Find an available {a['category'].lower()} in {a['city']}"]
+    latest = []  # what the assistant has just looked up
+    for item in reversed(st.session_state.history):
+        if item["role"] == "user":
+            break
+        latest += [step["tool"] for step in item["tools"]]
+    if a["assigned_to_name"] and "get_employee" not in latest:
+        ideas.insert(0, f"Who is {a['assigned_to_name']}'s manager?")
+    return [q for q in ideas if q not in asked]
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_register() -> None:
-    """Reads the tables, notes what changed, and draws the barcode across the page.
+    """Reads the tables, notes what changed, and draws the barcode in the sidebar.
     Refreshes on its own timer without re-running the chat."""
     tables = get("/tables")
     if tables is not None:
@@ -619,7 +707,7 @@ def live_register() -> None:
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_tables() -> None:
-    """Draws what live_register() last read. Declared after it, so it runs right after it."""
+    """Every table, as live_register() last read it. Drawn after it, so it runs right after it."""
     tables = st.session_state.snapshot
     if tables is None:
         return
@@ -667,6 +755,8 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
+    live_register()
+    st.toggle("Open the full register", key="show_register", help="Every table, beside the conversation")
     show_tools = st.toggle("Show the assistant's steps", value=True,
                            help="Each lookup the assistant made, and what it found")
     info = health()
@@ -681,56 +771,82 @@ with st.sidebar:
 # Main page
 # ---------------------------------------------------------------------------
 
-st.title("XYZ equipment register")
-live_register()
+def draw_greeting() -> None:
+    st.title("What do you need?")
+    snapshot = st.session_state.snapshot
+    free = [a for a in snapshot["assets"] if a["status"] == "Available"] if snapshot else []
+    st.write((f"{len(free)} of {len(snapshot['assets'])} assets are free right now. " if snapshot else "")
+             + "Ask where something is or who has it. To add or transfer equipment, just say so; "
+               "I'll show you the change before making it.")
+    with st.container(horizontal=True):
+        for example in EXAMPLES:
+            if st.button(example, disabled=busy):
+                send(example)
+                st.rerun()
 
-chat_col, data_col = st.columns([2, 3], gap="large")
 
-with data_col:
-    live_tables()
+def draw_conversation() -> None:
+    history = st.session_state.history
+    greeting = st.empty()  # a slot of its own, so it clears at once when a question is sent
+    if not history:
+        with greeting.container():
+            draw_greeting()
 
-with chat_col:
-    with st.container(height=PANEL_HEIGHT):
-        if not st.session_state.history:
-            st.write("Ask where something is, who has it, or what's free. "
-                     "To add or transfer equipment, say what you want; you approve it before anything changes.")
-            for example in EXAMPLES:
-                if st.button(example, width="stretch", disabled=busy):
-                    send(example)
+    for n, item in enumerate(history):
+        if item["role"] == "user":
+            with st.container(horizontal_alignment="right"):
+                with st.container(key=f"said_{n}", width="content"):
+                    st.write(item["content"])
+        elif item["role"] == "assistant":
+            with st.chat_message("assistant", avatar=AVATAR):
+                st.write(item["content"])
+        elif show_tools:
+            steps = len(item["tools"])
+            with st.expander(f"How I found this, {steps} step{'s' if steps != 1 else ''}"):
+                for step in item["tools"]:
+                    args = ", ".join(f"{k}={v!r}" for k, v in step["args"].items())
+                    st.markdown(f"**{step['tool']}** ({args})")
+                    st.code(step["result"] or "Waiting for your approval", language=None, wrap_lines=True)
+
+    if st.session_state.error:
+        st.error(st.session_state.error)
+    if busy:
+        wait_for_reply()
+        return
+
+    codes = mentioned_assets() if history else []
+    if st.session_state.pending:
+        with st.chat_message("assistant", avatar=AVATAR):
+            st.markdown("**Shall I make this change?**")
+            for action in st.session_state.pending:
+                st.write(action)
+            if codes:
+                live_cards(codes)
+            with st.container(horizontal=True):
+                st.button("Approve", type="primary", on_click=answer_pending, args=(True,))
+                st.button("Cancel", on_click=answer_pending, args=(False,))
+        return
+    if codes:
+        live_cards(codes)
+        with st.container(horizontal=True):
+            for question in next_questions(codes):
+                if st.button(question):
+                    send(question)
                     st.rerun()
 
-        for item in st.session_state.history:
-            if item["role"] == "tools":
-                if show_tools:
-                    n = len(item["tools"])
-                    with st.expander(f"{n} step{'s' if n != 1 else ''}"):
-                        for step in item["tools"]:
-                            args = ", ".join(f"{k}={v!r}" for k, v in step["args"].items())
-                            st.markdown(f"**{step['tool']}** ({args})")
-                            st.code(step["result"] or "Waiting for your approval", language=None, wrap_lines=True)
-                continue
-            avatar = ":material/person:" if item["role"] == "user" else ":material/barcode_scanner:"
-            with st.chat_message(item["role"], avatar=avatar):
-                st.write(item["content"])
 
-        if st.session_state.error:
-            st.error(st.session_state.error)
+if st.session_state.show_register:
+    chat_col, data_col = st.columns([1, 1], gap="large")
+    with chat_col:
+        draw_conversation()
+    with data_col:
+        live_tables()
+else:
+    draw_conversation()
 
-        if busy:
-            wait_for_reply()
-        elif st.session_state.pending:
-            with st.container(border=True):
-                st.markdown("**Approve this change?**")
-                for action in st.session_state.pending:
-                    st.write(action)
-                approve_col, cancel_col = st.columns(2)
-                approve_col.button("Approve", type="primary", width="stretch",
-                                   on_click=answer_pending, args=(True,))
-                cancel_col.button("Cancel", width="stretch", on_click=answer_pending, args=(False,))
-
-    if prompt := st.chat_input(
-        "Approve or cancel the change first" if st.session_state.pending else "Ask about equipment",
-        disabled=bool(st.session_state.pending) or busy, max_chars=2000,
-    ):
-        send(prompt)
-        st.rerun()
+if prompt := st.chat_input(
+    "Approve or cancel the change first" if st.session_state.pending else "Ask about equipment",
+    disabled=bool(st.session_state.pending) or busy, max_chars=2000,
+):
+    send(prompt)
+    st.rerun()
