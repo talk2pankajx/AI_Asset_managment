@@ -142,6 +142,8 @@ def main() -> int:
     provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
     if args.model:
         os.environ["GROQ_MODEL" if provider == "groq" else "OLLAMA_MODEL"] = args.model
+        # Measure this model alone: no other model may answer for it.
+        os.environ["GROQ_FALLBACK_MODELS"] = os.environ["OMNIROUTE_API_KEY"] = ""
     model = os.getenv("GROQ_MODEL" if provider == "groq" else "OLLAMA_MODEL")
 
     cases = [c for c in CASES if not args.only or c["id"] in args.only]

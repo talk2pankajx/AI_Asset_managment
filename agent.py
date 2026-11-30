@@ -42,17 +42,9 @@ def make_llm() -> BaseChatModel:
     provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
 
     if provider == "groq":
-        from langchain_groq import ChatGroq
-
         if not os.getenv("GROQ_API_KEY"):
             raise RuntimeError("GROQ_API_KEY is not set. Add it to .env (see .env.example).")
-        return ChatGroq(
-            model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
-            temperature=0,  # same question -> same tool choice, as far as possible
-            # With a fallback, give up on a rate limit at once and let the fallback answer;
-            # without one, retry (the client waits out the limit, which can take ~30-60 s).
-            max_retries=0 if fallback_enabled() else 2,
-        )
+        return _groq(os.getenv("GROQ_MODEL") or "qwen/qwen3.8-27b", last=not fallback_enabled())
 
     if provider == "ollama":
         from langchain_ollama import ChatOllama
@@ -70,37 +62,66 @@ def make_llm() -> BaseChatModel:
     raise RuntimeError(f"Unknown LLM_PROVIDER '{provider}'. Use 'groq' or 'ollama'.")
 
 
-# --- Fallback: OmniRoute (local OpenAI-compatible router) -------------------------
-# When the main model is rate-limited or unreachable, the same request goes to
-# OmniRoute's "free-chat" combo, which itself rotates between free providers.
-# Enabled only when OMNIROUTE_API_KEY is set in .env.
+def _groq(model: str, last: bool) -> BaseChatModel:
+    from langchain_groq import ChatGroq
+
+    return ChatGroq(
+        model=model,
+        temperature=0,  # same question -> same tool choice, as far as possible
+        # With another model to try, give up on a rate limit at once. The last one in line
+        # retries instead (the client waits out the limit, which can take ~30-60 s).
+        max_retries=2 if last else 0,
+    )
+
+
+# --- Fallbacks: what to try, in order, when the main model can't answer ---------------
+#   1. other Groq models (GROQ_FALLBACK_MODELS): Groq counts limits separately per model
+#   2. OmniRoute (local OpenAI-compatible router), only when OMNIROUTE_API_KEY is set
+
+def groq_fallback_models() -> list[str]:
+    """GROQ_FALLBACK_MODELS="a, b" -> ["a", "b"], without blanks, repeats or the main model."""
+    if os.getenv("LLM_PROVIDER", "groq").strip().lower() != "groq":
+        return []
+    names = [n.strip() for n in os.getenv("GROQ_FALLBACK_MODELS", "").split(",")]
+    main = os.getenv("GROQ_MODEL") or "qwen/qwen3.8-27b"
+    return [n for n in dict.fromkeys(names) if n and n != main]
+
+
+def fallback_names() -> list[str]:
+    """Every fallback in order, for /health and the CLI banner."""
+    omniroute = [os.getenv("OMNIROUTE_MODEL", "free-chat")] if os.getenv("OMNIROUTE_API_KEY") else []
+    return groq_fallback_models() + omniroute
+
 
 def fallback_enabled() -> bool:
-    return bool(os.getenv("OMNIROUTE_API_KEY"))
+    return bool(fallback_names())
 
 
-def make_fallback_llm() -> BaseChatModel | None:
-    if not fallback_enabled():
-        return None
-    from langchain_openai import ChatOpenAI
+def make_fallback_llms() -> list[BaseChatModel]:
+    models, omniroute = groq_fallback_models(), bool(os.getenv("OMNIROUTE_API_KEY"))
+    llms = [_groq(m, last=(m == models[-1] and not omniroute)) for m in models]
+    if omniroute:
+        from langchain_openai import ChatOpenAI
 
-    return ChatOpenAI(
-        model=os.getenv("OMNIROUTE_MODEL", "free-chat"),
-        base_url=os.getenv("OMNIROUTE_BASE_URL", "http://localhost:20128/v1"),
-        api_key=os.getenv("OMNIROUTE_API_KEY"),
-        temperature=0,
-        max_retries=1,
-        timeout=120,
-    )
+        llms.append(ChatOpenAI(
+            model=os.getenv("OMNIROUTE_MODEL", "free-chat"),
+            base_url=os.getenv("OMNIROUTE_BASE_URL", "http://localhost:20128/v1"),
+            api_key=os.getenv("OMNIROUTE_API_KEY"),
+            temperature=0,
+            max_retries=1,
+            timeout=120,
+        ))
+    return llms
 
 
 def _fallback_errors() -> tuple[type[Exception], ...]:
     """Errors that mean 'this provider can't answer right now' (not 'your request is wrong'):
-    rate limits, timeouts, connection failures and 5xx server errors."""
+    rate limits, timeouts, connection failures, 5xx server errors, and a model Groq has retired."""
     errors: list[type[Exception]] = []
     try:
         import groq
-        errors += [groq.RateLimitError, groq.APITimeoutError, groq.APIConnectionError, groq.InternalServerError]
+        errors += [groq.RateLimitError, groq.APITimeoutError, groq.APIConnectionError,
+                   groq.InternalServerError, groq.NotFoundError]
     except ImportError:
         pass
     try:
@@ -112,17 +133,17 @@ def _fallback_errors() -> tuple[type[Exception], ...]:
 
 
 def make_llm_with_tools(tools: list):
-    """Main model with tools bound, plus the fallback model if configured.
+    """Main model with tools bound, followed by its fallbacks in order.
 
-    with_fallbacks: try the main model; if it raises one of _fallback_errors(),
-    send the exact same messages to the fallback. Both get the same tools, so the
-    graph can't tell which one answered.
+    with_fallbacks: if a model raises one of _fallback_errors(), send the exact same
+    messages to the next. All get the same tools, so the graph can't tell which answered.
+    Every request starts from the main model again.
     """
     main = make_llm().bind_tools(tools)
-    backup = make_fallback_llm()
-    if backup is None:
+    backups = [llm.bind_tools(tools) for llm in make_fallback_llms()]
+    if not backups:
         return main
-    return main.with_fallbacks([backup.bind_tools(tools)], exceptions_to_handle=_fallback_errors())
+    return main.with_fallbacks(backups, exceptions_to_handle=_fallback_errors())
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +388,6 @@ def explain_error(e: Exception) -> str:
         return f"Ollama doesn't have that model. Run: ollama pull {os.getenv('OLLAMA_MODEL', '<model>')}"
     if "401" in text or "invalid api key" in text.lower():
         return "The API key was rejected. Check the key in .env."
-    if "429" in text or "rate limit" in text.lower():
+    if getattr(e, "status_code", None) == 429 or "429" in text or "rate limit" in text.lower():
         return "The model's rate limit was hit. Wait a minute and try again."
     return f"Something went wrong talking to the model: {type(e).__name__}: {text[:200]}"

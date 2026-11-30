@@ -196,6 +196,5 @@ def health() -> dict:
     """Which model is configured and how much data is loaded."""
     provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
     model = os.getenv("GROQ_MODEL" if provider == "groq" else "OLLAMA_MODEL")
-    fallback = os.getenv("OMNIROUTE_MODEL", "free-chat") if agent.fallback_enabled() else None
-    return {"status": "ok", "provider": provider, "model": model, "fallback": fallback,
+    return {"status": "ok", "provider": provider, "model": model, "fallbacks": agent.fallback_names(),
             "data": db.table_counts()}

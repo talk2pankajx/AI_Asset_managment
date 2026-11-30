@@ -26,7 +26,7 @@ EXIT_WORDS = {"exit", "quit", "bye"}
 def model_label() -> str:
     provider = os.getenv("LLM_PROVIDER", "groq").lower()
     model = os.getenv("GROQ_MODEL" if provider == "groq" else "OLLAMA_MODEL", "default")
-    backup = f" (fallback: omniroute / {os.getenv('OMNIROUTE_MODEL', 'free-chat')})" if agent.fallback_enabled() else ""
+    backup = f" (then: {', '.join(agent.fallback_names())})" if agent.fallback_enabled() else ""
     return f"{provider} / {model}{backup}"
 
 

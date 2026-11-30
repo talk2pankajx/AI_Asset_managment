@@ -80,6 +80,7 @@ Copy-Item .env.example .env
 | `LLM_PROVIDER` | yes | `groq` or `ollama` |
 | `GROQ_API_KEY` | yes (for Groq) | Your Groq key |
 | `GROQ_MODEL` | yes (for Groq) | Model name; `openai/gpt-oss-120b` recommended |
+| `GROQ_FALLBACK_MODELS` | no | Other Groq models to try, in order, when the main one hits its limit. Comma-separated |
 | `OMNIROUTE_API_KEY` / `_BASE_URL` / `_MODEL` | no | Fallback provider; empty key disables it |
 | `ASSETS_DB` | no | File path to persist asset data (default: in memory) |
 | `CHAT_HISTORY_DB` | no | Where the UI stores chat history |
@@ -93,7 +94,7 @@ Copy-Item .env.example .env
 
 **Deploying:** no `.env` file is needed; see [Deploy](#deploy).
 
-> **Model choice:** `openai/gpt-oss-120b` on Groq's free tier handles tool calls reliably. Smaller free-tier models (e.g. `qwen/qwen3.8-27b`) may interpret prompts like "Add a Dell laptop" without calling `add_asset`. If you hit Groq's daily token limit, configure `OMNIROUTE_API_KEY` as a fallback or wait for the limit to reset.
+> **Model choice:** `openai/gpt-oss-120b` on Groq's free tier handles tool calls reliably. Smaller free-tier models (e.g. `qwen/qwen3.8-27b`) may interpret prompts like "Add a Dell laptop" without calling `add_asset`. Groq counts limits separately per model, so list smaller models in `GROQ_FALLBACK_MODELS` as backups rather than as the main model.
 
 ### Run
 
@@ -339,7 +340,7 @@ ui.py                   Streamlit UI: chat with saved history, beside live table
 .streamlit/             UI theme, and a template for the deployed app's secrets
 live_tables.py          finds what changed between two /tables snapshots (used by ui.py)
 eval.py                 runs 16 scenarios on the real model and scores tool choice
-tests/                  70 pytest tests with a scripted fake LLM (graph, API, fallback, live tables, access control)
+tests/                  81 pytest tests with a scripted fake LLM (graph, API, fallback, live tables, access control)
 diagrams/               Mermaid sources and PNGs for the architecture, graph, confirm flow and ER diagram
 requirements.txt        pinned versions
 .env.example            settings template without secrets (copy to .env)
@@ -370,7 +371,7 @@ chat_history.db         local SQLite storing UI conversation history (auto-creat
 
 ## Testing and evaluation
 
-### Unit tests (70)
+### Unit tests (81)
 
 These use a scripted fake LLM, so they need no API key, cost nothing and give the same result every run.
 
@@ -421,7 +422,7 @@ The eval earned its place. In an early run with a smaller model, the agent answe
 
 **Model and provider**
 
-- **Groq free-tier rate limit.** The free tier has a daily token cap. If you hit it, configure `OMNIROUTE_API_KEY` for a fallback, or switch to a Groq paid plan. `openai/gpt-oss-20b` is a smaller alternative if the 120b model exhausts your quota faster.
+- **Groq free-tier rate limit.** The free tier has a daily token cap. If you hit it, the models in `GROQ_FALLBACK_MODELS` take over (then OmniRoute, if configured); for more, switch to a Groq paid plan. `openai/gpt-oss-20b` is a smaller alternative if the 120b model exhausts your quota faster.
 - **The OmniRoute fallback** is unit-tested with a simulated rate limit. A live check confirmed that `free-chat` makes correct tool calls (it was served by `openai/gpt-oss-120b`). The combo can route to different models, though, so answers may vary in style after a switch.
 
 **Behaviour**
