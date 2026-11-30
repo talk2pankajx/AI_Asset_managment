@@ -6,15 +6,23 @@ with the cells that just changed highlighted.
 Run (two terminals):
     uvicorn api:app --port 8000
     streamlit run ui.py --server.address localhost
-(--server.address localhost: Streamlit otherwise listens on every network interface,
-so anyone on your network could open the UI and change assets through it.)
-Set API_URL if the API is not on http://127.0.0.1:8000.
+or as one program, with the API inside this process (Streamlit Community Cloud): EMBED_API=1
+
+Settings (Streamlit secrets, environment or .env): EMBED_API, API_URL, API_TOKEN, UI_PASSWORD,
+DEPLOYED, CHAT_HISTORY_DB, and with EMBED_API also the API's own (GROQ_API_KEY, ...).
+Without UI_PASSWORD the UI only opens for a browser on this computer.
+With UI_PASSWORD set, the UI asks for it and each visitor sees only their own chats.
 """
 
 from datetime import datetime
+import hmac
+import html
+import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -23,12 +31,35 @@ import uuid
 import pandas as pd
 import requests
 import streamlit as st
+from dotenv import load_dotenv
 
 from live_tables import KEYS, describe, diff_tables
+
+def load_settings() -> None:
+    """Environment first, then Streamlit secrets, then .env. All end up as environment variables,
+    which is where the API (embedded or not) reads its settings from."""
+    try:
+        for name, value in st.secrets.items():
+            if isinstance(value, (str, int, float, bool)):
+                os.environ.setdefault(name, str(value))
+    except st.errors.StreamlitSecretNotFoundError:
+        pass  # no secrets file: normal on a local machine
+    load_dotenv(Path(__file__).parent / ".env")
+
+
+def is_on(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+load_settings()
 
 # 127.0.0.1, not localhost: on Windows "localhost" tries IPv6 first, which uvicorn does not
 # listen on, and every single request then takes 2 seconds instead of 0.02.
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
+API_TOKEN = os.getenv("API_TOKEN", "")
+UI_PASSWORD = os.getenv("UI_PASSWORD", "")
+DEPLOYED = is_on("DEPLOYED")
+EMBED_API = is_on("EMBED_API")
 TIMEOUT = 180  # seconds; Groq's free tier may wait out its rate limit before answering
 CHAT_HISTORY_DB = os.getenv("CHAT_HISTORY_DB", str(Path(__file__).parent / "chat_history.db"))
 
@@ -40,11 +71,109 @@ EXAMPLES = [
     "Add a Dell laptop AST1025 in Pune",
 ]
 
+# Status colours read on both the light and the dark theme. Amber is used for changes only.
+INK = {"Assigned": "#5B7BE0", "Available": "#2FA36B", "Retired": "#8A96A6"}
+CHANGED = "#F2A900"
 REFRESH_SECONDS = 2     # how often the tables are re-read
 HIGHLIGHT_SECONDS = 30  # how long a changed cell stays highlighted
-PANEL_HEIGHT = 520      # chat and tables are about the same height, so both stay on screen
+PANEL_HEIGHT = 430      # chat; the tables beside it come to about the same height
+TABLE_HEIGHT = 300
 
-st.set_page_config(page_title="Asset Assistant", page_icon=":material/devices:", layout="wide")
+st.set_page_config(page_title="XYZ equipment register", page_icon=":material/barcode:", layout="wide")
+
+st.html(f"""<style>
+  .block-container {{ padding-top: 3.25rem; padding-bottom: 1.5rem; }}
+  h1 {{ font-size: 1.9rem !important; padding: 0 0 .75rem !important; }}
+  .register {{ display: flex; flex-wrap: wrap; gap: .75rem 2rem; align-items: flex-end; }}
+  .register .city {{ flex: var(--n) 1 calc(var(--n) * 9px); display: flex; flex-direction: column; gap: .35rem; }}
+  .register .bars {{ display: flex; gap: 6px; align-items: flex-end; height: 72px; }}
+  .register .bar {{ flex: 1 1 4px; max-width: 14px; height: 100%; background: var(--ink); }}
+  .register .bar.available {{ background: none; border: 2px solid var(--ink); box-sizing: border-box; }}
+  .register .bar.retired {{ height: 45%; }}
+  .register .bar.changed {{ background: {CHANGED}; border-color: {CHANGED}; outline: 2px solid {CHANGED}; outline-offset: 2px; }}
+  .register .name {{ font-size: .85rem; }}
+  .legend {{ display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin-top: .75rem; font-size: .9rem; }}
+  .legend span::before {{ content: ""; display: inline-block; width: 7px; height: 13px; margin-right: .5rem;
+      vertical-align: -1px; background: var(--ink); box-sizing: border-box; }}
+  .legend .available::before {{ background: none; border: 2px solid var(--ink); }}
+  .legend .retired::before {{ height: 7px; }}
+</style>""")
+
+
+# ---------------------------------------------------------------------------
+# Sign-in: nothing below runs, and the API is not called, until it succeeds
+# ---------------------------------------------------------------------------
+
+def visitor_is_local() -> bool:
+    """A safety net for a forgotten --server.address localhost, not the protection itself: an
+    address can be spoofed or hidden by a proxy. Hosted apps are covered by DEPLOYED / EMBED_API."""
+    ip = st.context.ip_address  # None when the browser is on this computer
+    return ip is None or ipaddress.ip_address(ip).is_loopback
+
+
+def require_sign_in() -> None:
+    if not UI_PASSWORD:
+        if DEPLOYED or EMBED_API or not visitor_is_local():
+            st.error("This app has no password set, so it only opens on the computer it runs on. "
+                     "Set UI_PASSWORD in the host's secrets.")
+            st.stop()
+        return
+    if st.session_state.get("signed_in"):
+        return
+    with st.container(width=420):
+        st.title("XYZ equipment register")
+        st.write("Look up, assign and transfer the company's IT equipment.")
+        with st.form("sign_in"):
+            given = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", type="primary")
+        if submitted:
+            if hmac.compare_digest(given.encode(), UI_PASSWORD.encode()):
+                st.session_state.signed_in = True
+                st.rerun()
+            time.sleep(1)  # slows down guessing
+            st.error("That password isn't right. Check it with whoever shared the link.")
+    st.stop()
+
+
+require_sign_in()
+
+
+@st.cache_resource(show_spinner="Starting the register...")
+def start_embedded_api() -> tuple[str, str]:
+    """Run api.py inside this process, once for all visitors. Returns (url, token).
+    It listens on 127.0.0.1 only, on a free port, and still requires the token."""
+    import uvicorn
+
+    if not os.getenv("API_TOKEN"):
+        os.environ["API_TOKEN"] = secrets.token_urlsafe(32)
+    import api
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(api.app, log_level="warning"))
+
+    def run() -> None:
+        try:
+            server.run(sockets=[sock])
+        except SystemExit:  # uvicorn's way of saying startup failed; it has logged the reason
+            sock.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.time() + 60
+    while not server.started:
+        if not thread.is_alive() or time.time() > deadline:
+            raise RuntimeError("The embedded API did not start. Check the app's log and secrets.")
+        time.sleep(0.05)
+    return f"http://127.0.0.1:{sock.getsockname()[1]}", os.environ["API_TOKEN"]
+
+
+if EMBED_API:
+    try:
+        API_URL, API_TOKEN = start_embedded_api()
+    except RuntimeError as e:
+        st.error(str(e))
+        st.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +222,15 @@ def _make_title(history: list[dict]) -> str:
     return "New chat"
 
 
+def _own_chats() -> dict | None:
+    """With a password the app is shared, so chats stay in the visitor's own session:
+    a common file would show everyone everyone else's conversations. None = use the file."""
+    return st.session_state.setdefault("own_chats", {}) if UI_PASSWORD else None
+
+
 def list_conversations(limit: int = 20) -> list[dict]:
+    if (own := _own_chats()) is not None:
+        return sorted(own.values(), key=lambda c: c["updated_at"], reverse=True)[:limit]
     conn = _history_conn()
     try:
         rows = conn.execute(
@@ -117,6 +254,8 @@ def list_conversations(limit: int = 20) -> list[dict]:
 
 
 def load_conversation(conv_id: str) -> dict | None:
+    if (own := _own_chats()) is not None:
+        return own.get(conv_id)
     conn = _history_conn()
     try:
         row = conn.execute(
@@ -144,6 +283,11 @@ def save_current_conversation() -> None:
     conv_id = st.session_state.conv_id
     title = _make_title(st.session_state.history)
     now = datetime.now().isoformat(timespec="seconds")
+    if (own := _own_chats()) is not None:
+        own[conv_id] = {"id": conv_id, "title": title, "thread_id": st.session_state.thread_id,
+                        "history": st.session_state.history, "pending": st.session_state.pending,
+                        "updated_at": now}
+        return
     conn = _history_conn()
     try:
         conn.execute(
@@ -171,12 +315,15 @@ def save_current_conversation() -> None:
 
 
 def delete_conversation(conv_id: str) -> None:
-    conn = _history_conn()
-    try:
-        conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
-        conn.commit()
-    finally:
-        _close_if_file(conn)
+    if (own := _own_chats()) is not None:
+        own.pop(conv_id, None)
+    else:
+        conn = _history_conn()
+        try:
+            conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            conn.commit()
+        finally:
+            _close_if_file(conn)
     if st.session_state.conv_id == conv_id:
         start_new_chat()
 
@@ -185,14 +332,17 @@ def delete_conversation(conv_id: str) -> None:
 # Talking to the API
 # ---------------------------------------------------------------------------
 
+HEADERS = {"Authorization": f"Bearer {API_TOKEN}"} if API_TOKEN else {}
+
+
 def _request(path: str, payload: dict) -> dict:
     """POST to the API. Returns {"response", "status", "error"}.
     Runs on a background thread, so it must not touch Streamlit."""
     try:
-        r = requests.post(f"{API_URL}{path}", json=payload, timeout=TIMEOUT)
+        r = requests.post(f"{API_URL}{path}", json=payload, headers=HEADERS, timeout=TIMEOUT)
     except requests.ConnectionError:
         return {"response": None, "status": None,
-                "error": f"Can't reach the API at {API_URL}. Start it with: uvicorn api:app"}
+                "error": "The register's server isn't responding. Try again in a minute."}
     except requests.Timeout:
         return {"response": None, "status": None, "error": "The API took too long to answer. Try again."}
     except requests.RequestException as e:
@@ -219,11 +369,18 @@ def start_job(path: str, payload: dict, label: str) -> None:
 
 
 def get(path: str, params: dict | None = None, timeout: int = 5) -> dict | None:
+    """GET from the API, or None. The reason is kept in st.session_state.get_error."""
     try:
-        r = requests.get(f"{API_URL}{path}", params=params, timeout=timeout)
-        return r.json() if r.status_code == 200 else None
+        r = requests.get(f"{API_URL}{path}", params=params, headers=HEADERS, timeout=timeout)
     except requests.RequestException:
+        st.session_state.get_error = "The register's server isn't responding. Trying again every few seconds."
         return None
+    if r.status_code == 200:
+        return r.json()
+    st.session_state.get_error = (
+        "The server rejected this app's token. Set the same API_TOKEN for the UI and the API."
+        if r.status_code == 401 else f"The server returned an error ({r.status_code}). Trying again every few seconds.")
+    return None
 
 
 def health() -> dict | None:
@@ -350,8 +507,8 @@ def wait_for_reply() -> None:
         if job is not None:
             finish_job(job)
         st.rerun()
-    with st.chat_message("assistant"):
-        st.markdown(f":material/hourglass_top: *{job['label']}*")
+    with st.chat_message("assistant", avatar=":material/barcode_scanner:"):
+        st.write(job["label"])
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +550,7 @@ def draw_table(table: str, rows: list[dict]) -> None:
     """Draw one table, recently changed rows first, with the changed cells coloured."""
     columns, key_col = COLUMNS[table], KEYS[table]
     if not rows:
-        st.info("No rows match.")
+        st.write("Nothing matches these filters. Clear the search or choose All.")
         return
     recent = {k: h for (t, k), h in st.session_state.highlights.items() if t == table}
     rows = sorted(rows, key=lambda r: r[key_col] not in recent)  # stable: otherwise keeps its order
@@ -407,7 +564,7 @@ def draw_table(table: str, rows: list[dict]) -> None:
         elif hit:
             styles.loc[i, [c for c in hit["fields"] if c in columns]] = UPDATED_STYLE
     styled = frame.style.apply(lambda _: styles, axis=None)
-    st.dataframe(styled, hide_index=True, width="stretch", height=PANEL_HEIGHT - 190,
+    st.dataframe(styled, hide_index=True, width="stretch", height=TABLE_HEIGHT,
                  column_config=dict(columns))
 
 
@@ -425,29 +582,50 @@ def asset_filters(assets: list[dict]) -> list[dict]:
             and (not text or any(text in (a[c] or "").lower() for c in searched))]
 
 
+def draw_register(assets: list[dict]) -> None:
+    """The register as a barcode: one bar per asset, grouped by city. Height and fill show the
+    status (so it doesn't rely on colour), amber marks an asset that just changed."""
+    cities = []
+    for city in sorted({a["city"] for a in assets}):
+        bars = []
+        for a in (x for x in assets if x["city"] == city):
+            changed = " changed" if ("assets", a["asset_code"]) in st.session_state.highlights else ""
+            holder = a["assigned_to_name"] or a["status"]
+            tip = html.escape(f"{a['asset_code']}, {a['asset_name']}, {holder}", quote=True)
+            bars.append(f'<div class="bar {a["status"].lower()}{changed}" '
+                        f'style="--ink:{INK[a["status"]]}" title="{tip}"></div>')
+        cities.append(f'<div class="city" style="--n:{len(bars)}"><div class="bars">{"".join(bars)}</div>'
+                      f'<div class="name">{html.escape(city)}</div></div>')
+    counts = {s: sum(a["status"] == s for a in assets) for s in INK}
+    legend = "".join(f'<span class="{s.lower()}" style="--ink:{INK[s]}">{n} {s.lower()}</span>'
+                     for s, n in counts.items())
+    summary = ", ".join(f"{n} {s.lower()}" for s, n in counts.items())
+    st.html(f'<div class="register" role="img" aria-label="{len(assets)} assets: {summary}">{"".join(cities)}</div>'
+            f'<div class="legend">{legend}</div>')
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
-def live_panel() -> None:
-    """The right-hand side. Refreshes on its own timer without re-running the chat."""
+def live_register() -> None:
+    """Reads the tables, notes what changed, and draws the barcode across the page.
+    Refreshes on its own timer without re-running the chat."""
     tables = get("/tables")
-    online = tables is not None
-    if online:
+    if tables is not None:
         record_changes(tables)
     else:
-        st.warning(f"Can't reach the API at {API_URL}. Retrying every {REFRESH_SECONDS} seconds.",
-                   icon=":material/cloud_off:")
-        tables = st.session_state.snapshot
-        if tables is None:
-            return
+        st.warning(st.session_state.get_error, icon=":material/cloud_off:")
+    if st.session_state.snapshot is not None:
+        draw_register(st.session_state.snapshot["assets"])
 
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def live_tables() -> None:
+    """Draws what live_register() last read. Declared after it, so it runs right after it."""
+    tables = st.session_state.snapshot
+    if tables is None:
+        return
     assets = tables["assets"]
-    by_status = {s: sum(a["status"] == s for a in assets) for s in ("Assigned", "Available", "Retired")}
-    numbers = {"Assets": len(assets), **by_status, "Transfers": len(tables["transfer_history"])}
-    for col, (label, value) in zip(st.columns(len(numbers)), numbers.items()):
-        col.metric(label, value)
-
     assets_tab, employees_tab, history_tab, activity_tab = st.tabs(
-        [":material/devices: Assets", ":material/group: Employees",
-         ":material/swap_horiz: Transfer history", ":material/bolt: Live changes"])
+        ["Assets", "Employees", "Transfers", "Changes"])
     with assets_tab:
         draw_table("assets", asset_filters(assets))
     with employees_tab:
@@ -456,101 +634,103 @@ def live_panel() -> None:
         draw_table("transfer_history", tables["transfer_history"])
     with activity_tab:
         if not st.session_state.activity:
-            st.info("Changes made while this page is open appear here.")
+            st.write("Nothing has changed since you opened this page. Ask the assistant to transfer or add something.")
         for at, text in st.session_state.activity:
-            st.markdown(f"`{at}`  {text}")
-    if online:
-        st.caption(f":green[●] Live, updated {datetime.now():%H:%M:%S}. "
-                   "Green row = new, amber cell = just changed.")
-    else:
-        st.caption(":red[●] Offline: showing the last data received.")
+            st.text(f"{at}   {text}")
+    st.caption("Updates by itself. Amber marks a change, green a new row.")
 
 
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
-with st.sidebar:
-    st.header("Asset Assistant")
-    info = health()
-    if info:
-        st.caption(f"Model: {info['provider']} / {info['model']}")
-    else:
-        st.error(f"API not reachable at {API_URL}")
+busy = st.session_state.job is not None
 
-    show_tools = st.toggle("Show tool calls", value=True, help="See which tools the agent chose and what they returned")
-    busy = st.session_state.job is not None
-    st.button("New conversation", on_click=start_new_chat, type="primary", use_container_width=True, disabled=busy)
+with st.sidebar:
+    st.button("New conversation", on_click=start_new_chat, type="primary", width="stretch", disabled=busy)
 
     saved_chats = list_conversations()
     if saved_chats:
-        st.subheader("Saved chats")
-        for conv in saved_chats:
-            is_active = conv["id"] == st.session_state.conv_id
-            col_open, col_del = st.columns([5, 1])
-            label = f"▶ {conv['title']}" if is_active else conv["title"]
-            if col_open.button(label, key=f"open_{conv['id']}", use_container_width=True,
-                               disabled=busy or (bool(st.session_state.pending) and not is_active)):
-                _apply_conversation(conv)
-                st.rerun()
-            if col_del.button("✕", key=f"del_{conv['id']}", help="Delete chat",
-                              disabled=busy or (bool(st.session_state.pending) and is_active)):
-                delete_conversation(conv["id"])
-                st.rerun()
-
-    st.subheader("Try asking")
-    for example in EXAMPLES:
-        if st.button(example, use_container_width=True, disabled=busy or bool(st.session_state.pending)):
-            send(example)
+        st.subheader("Conversations")
+    for conv in saved_chats:
+        is_active = conv["id"] == st.session_state.conv_id
+        col_open, col_del = st.columns([5, 1])
+        if col_open.button(conv["title"], key=f"open_{conv['id']}", width="stretch",
+                           type="secondary" if is_active else "tertiary",
+                           disabled=busy or (bool(st.session_state.pending) and not is_active)):
+            _apply_conversation(conv)
+            st.rerun()
+        if col_del.button("", icon=":material/delete:", key=f"del_{conv['id']}", type="tertiary",
+                          help=f"Delete {conv['title']}",
+                          disabled=busy or (bool(st.session_state.pending) and is_active)):
+            delete_conversation(conv["id"])
             st.rerun()
 
+    st.divider()
+    show_tools = st.toggle("Show the assistant's steps", value=True,
+                           help="Each lookup the assistant made, and what it found")
+    info = health()
+    if info:
+        st.caption(f"Answers by {info['model']} on {info['provider'].title()}")
+    if UI_PASSWORD and st.button("Sign out", type="tertiary"):
+        st.session_state.clear()
+        st.rerun()
+
 
 # ---------------------------------------------------------------------------
-# Conversation
+# Main page
 # ---------------------------------------------------------------------------
 
-st.subheader("XYZ Technologies - IT assets")
+st.title("XYZ equipment register")
+live_register()
 
 chat_col, data_col = st.columns([2, 3], gap="large")
 
 with data_col:
-    live_panel()
+    live_tables()
 
 with chat_col:
     with st.container(height=PANEL_HEIGHT):
         if not st.session_state.history:
-            st.info("Ask a question below or pick an example in the sidebar.")
+            st.write("Ask where something is, who has it, or what's free. "
+                     "To add or transfer equipment, say what you want; you approve it before anything changes.")
+            for example in EXAMPLES:
+                if st.button(example, width="stretch", disabled=busy):
+                    send(example)
+                    st.rerun()
 
         for item in st.session_state.history:
             if item["role"] == "tools":
                 if show_tools:
-                    with st.expander(f"Tools used ({len(item['tools'])})", icon=":material/build:"):
+                    n = len(item["tools"])
+                    with st.expander(f"{n} step{'s' if n != 1 else ''}"):
                         for step in item["tools"]:
                             args = ", ".join(f"{k}={v!r}" for k, v in step["args"].items())
-                            st.markdown(f"**{step['tool']}**({args})")
-                            st.code(step["result"] or "(waiting for confirmation)", language=None)
+                            st.markdown(f"**{step['tool']}** ({args})")
+                            st.code(step["result"] or "Waiting for your approval", language=None, wrap_lines=True)
                 continue
-            with st.chat_message(item["role"]):
+            avatar = ":material/person:" if item["role"] == "user" else ":material/barcode_scanner:"
+            with st.chat_message(item["role"], avatar=avatar):
                 st.write(item["content"])
 
         if st.session_state.error:
             st.error(st.session_state.error)
 
-        if st.session_state.job is not None:
+        if busy:
             wait_for_reply()
         elif st.session_state.pending:
             with st.container(border=True):
-                st.warning("This will change the database:", icon=":material/warning:")
+                st.markdown("**Approve this change?**")
                 for action in st.session_state.pending:
-                    st.write(f"- {action}")
+                    st.write(action)
                 approve_col, cancel_col = st.columns(2)
-                approve_col.button("Approve", type="primary", use_container_width=True,
+                approve_col.button("Approve", type="primary", width="stretch",
                                    on_click=answer_pending, args=(True,))
-                cancel_col.button("Cancel", use_container_width=True, on_click=answer_pending, args=(False,))
+                cancel_col.button("Cancel", width="stretch", on_click=answer_pending, args=(False,))
 
     if prompt := st.chat_input(
-        "Click Approve or Cancel above..." if st.session_state.pending else "Ask about an asset, e.g. Where is AST1002?",
-        disabled=bool(st.session_state.pending or st.session_state.job),
+        "Approve or cancel the change first" if st.session_state.pending else "Ask about equipment",
+        disabled=bool(st.session_state.pending) or busy, max_chars=2000,
     ):
         send(prompt)
         st.rerun()

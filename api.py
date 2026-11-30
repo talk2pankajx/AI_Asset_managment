@@ -8,13 +8,15 @@ Flow for a change (add / transfer):
   2. POST /chat/resume   -> {"approve": true}  -> the change runs, reply comes back
 """
 
+import hmac
 import os
 import threading
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, Field
 
@@ -23,10 +25,31 @@ import db
 import tools
 
 
+_bearer = HTTPBearer(auto_error=False)
+
+
+def require_token(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> None:
+    """Every endpoint except /health needs "Authorization: Bearer <API_TOKEN>".
+    With API_TOKEN unset (local use) the API is open."""
+    expected = os.getenv("API_TOKEN", "")
+    if not expected:
+        return
+    given = creds.credentials if creds else ""
+    if not hmac.compare_digest(given.encode(), expected.encode()):  # constant-time
+        raise HTTPException(status_code=401, detail="Missing or wrong API token.",
+                            headers={"WWW-Authenticate": "Bearer"})
+
+
+def is_deployed() -> bool:
+    return os.getenv("DEPLOYED", "").strip().lower() in {"1", "true", "yes"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Build the database and the graph once, when the server starts.
     Tests put a fake-LLM graph on app.state.graph first, so it is only built if missing."""
+    if is_deployed() and not os.getenv("API_TOKEN"):
+        raise RuntimeError("DEPLOYED is set but API_TOKEN is not. Refusing to start an open API.")
     db.table_counts()  # builds the in-memory DB now, so the first request isn't slower
     if getattr(app.state, "graph", None) is None:
         app.state.graph = agent.build_graph()
@@ -51,7 +74,7 @@ _thread_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
 # ---------------------------------------------------------------------------
 
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1, examples=["Who is using AST1002, and who is their manager?"])
+    message: str = Field(..., min_length=1, max_length=2000, examples=["Who is using AST1002, and who is their manager?"])
     thread_id: str | None = Field(None, description="Conversation ID. Leave empty to start a new one; "
                                                     "send the returned ID back to keep the context.")
 
@@ -101,7 +124,7 @@ def _respond(thread_id: str, step, before: int) -> ChatResponse:
     return ChatResponse(thread_id=thread_id, tool_steps=agent.tool_steps(new_messages), **out)
 
 
-@app.post("/chat", response_model=ChatResponse, summary="Send a message")
+@app.post("/chat", dependencies=[Depends(require_token)], response_model=ChatResponse, summary="Send a message")
 def chat(req: ChatRequest) -> ChatResponse:
     """Ask a question or request a change. If the agent wants to add or transfer an
     asset, the response has `pending_actions` and nothing is changed yet."""
@@ -112,7 +135,7 @@ def chat(req: ChatRequest) -> ChatResponse:
         return _respond(thread_id, lambda: agent.chat(graph, thread_id, req.message), before)
 
 
-@app.post("/chat/resume", response_model=ChatResponse, summary="Confirm or cancel a pending change",
+@app.post("/chat/resume", dependencies=[Depends(require_token)], response_model=ChatResponse, summary="Confirm or cancel a pending change",
           responses={409: {"description": "No change is waiting for confirmation on this thread"}})
 def chat_resume(req: ResumeRequest) -> ChatResponse:
     """Answer the confirmation from /chat: `approve: true` runs the change, `false` cancels it."""
@@ -124,7 +147,7 @@ def chat_resume(req: ResumeRequest) -> ChatResponse:
         return _respond(req.thread_id, lambda: agent.resume(graph, req.thread_id, req.approve), before)
 
 
-@app.get("/chat/{thread_id}", response_model=ThreadStateResponse, summary="Read saved conversation state",
+@app.get("/chat/{thread_id}", dependencies=[Depends(require_token)], response_model=ThreadStateResponse, summary="Read saved conversation state",
          responses={404: {"description": "No conversation found for this thread_id"}})
 def get_chat(thread_id: str) -> ThreadStateResponse:
     """Return all user/assistant messages, tool calls with results, and pending confirmations for a thread."""
@@ -148,7 +171,7 @@ def get_chat(thread_id: str) -> ThreadStateResponse:
     )
 
 
-@app.get("/assets", summary="List IT assets")
+@app.get("/assets", dependencies=[Depends(require_token)], summary="List IT assets")
 def list_assets(category: str | None = None, city: str | None = None,
                 status: str | None = None, limit: int = 100) -> dict:
     """Return assets matching optional filters plus known cities."""
@@ -161,7 +184,7 @@ def list_assets(category: str | None = None, city: str | None = None,
     }
 
 
-@app.get("/tables", summary="Every row of every table")
+@app.get("/tables", dependencies=[Depends(require_token)], summary="Every row of every table")
 def tables() -> dict:
     """Assets, employees and transfer history in one consistent snapshot.
     The UI polls this to show changes as they happen."""

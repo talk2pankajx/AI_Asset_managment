@@ -12,5 +12,7 @@ import db  # noqa: E402
 def fresh_db(monkeypatch):
     """Every test starts from the seed CSVs, in memory."""
     monkeypatch.setenv("ASSETS_DB", ":memory:")
+    for name in ("API_TOKEN", "UI_PASSWORD", "DEPLOYED", "EMBED_API"):   # whatever is in .env, tests start open
+        monkeypatch.setenv(name, "")
     db.init_db()
     yield

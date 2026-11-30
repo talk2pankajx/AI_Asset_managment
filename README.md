@@ -12,6 +12,7 @@ An AI agent decides which tool to call for each message. Nothing is routed by ha
   - [Install](#install)
   - [Configure](#configure)
   - [Run](#run)
+  - [Deploy](#deploy)
 - [API](#api)
 - [How it works](#how-it-works)
   - [Architecture](#architecture)
@@ -68,25 +69,10 @@ There is no separate database step. The database is built in memory from `schema
 
 ### Configure
 
-Create a file named `.env` in the project folder:
+Copy the template, then put your Groq key in `.env`:
 
-```ini
-# Which model provider to use: groq | ollama
-LLM_PROVIDER=groq
-GROQ_API_KEY=your-groq-key
-GROQ_MODEL=openai/gpt-oss-120b
-
-# Optional fallback when Groq is rate-limited or down (OmniRoute, OpenAI-compatible).
-# Leave the key empty to turn it off.
-OMNIROUTE_API_KEY=
-OMNIROUTE_BASE_URL=http://localhost:20128/v1
-OMNIROUTE_MODEL=free-chat
-
-# Optional: keep data between restarts by naming a file (default: in memory)
-# ASSETS_DB=assets.db
-
-# Optional: change where the UI saves chat history (default: chat_history.db next to ui.py)
-# CHAT_HISTORY_DB=chat_history.db
+```powershell
+Copy-Item .env.example .env
 ```
 
 | Variable | Required | Purpose |
@@ -97,8 +83,15 @@ OMNIROUTE_MODEL=free-chat
 | `OMNIROUTE_API_KEY` / `_BASE_URL` / `_MODEL` | no | Fallback provider; empty key disables it |
 | `ASSETS_DB` | no | File path to persist asset data (default: in memory) |
 | `CHAT_HISTORY_DB` | no | Where the UI stores chat history |
+| `API_TOKEN` | when deployed separately | Secret the UI sends to the API; the same value for both. Empty = open API. Generated automatically with `EMBED_API` |
+| `UI_PASSWORD` | when deployed | Password for the UI. With it set, chats stay private to each visitor and are not saved to disk |
+| `EMBED_API` | when deployed | `1` runs the API inside the UI's process. Always needs `UI_PASSWORD` |
+| `DEPLOYED` | when deployed | `1` makes the API refuse to start without `API_TOKEN`, and the UI refuse to open without `UI_PASSWORD` |
+| `API_URL` | no | Where the UI finds the API (default `http://127.0.0.1:8000`) |
 
-`.env` is listed in `.gitignore`. Never commit it.
+`.env` is listed in `.gitignore`. Never commit it: this repository is public.
+
+**Deploying:** no `.env` file is needed; see [Deploy](#deploy).
 
 > **Model choice:** `openai/gpt-oss-120b` on Groq's free tier handles tool calls reliably. Smaller free-tier models (e.g. `qwen/qwen3.8-27b`) may interpret prompts like "Add a Dell laptop" without calling `add_asset`. If you hit Groq's daily token limit, configure `OMNIROUTE_API_KEY` as a fallback or wait for the limit to reset.
 
@@ -138,10 +131,11 @@ streamlit run ui.py --server.address localhost
 
 Open <http://localhost:8501>. Interactive API docs are at <http://localhost:8000/docs>.
 
-> **Security:** `--server.address localhost` matters. Without it, Streamlit listens on every network interface, so anyone on your network could open the UI and approve transfers.
+> **Security:** `--server.address localhost` keeps the UI on this machine. Without a password, the UI also refuses visitors from other computers, but don't rely on that alone.
 
 **UI features:**
 
+- **The register as a barcode:** one bar per asset, grouped by city. Filled = assigned, outlined = available, short = retired, amber = just changed.
 - **Live tables next to the chat:** all assets, employees and transfer history, re-read every 2 seconds. When the assistant makes a change, the row moves to the top, changed cells turn amber, new rows turn green (for 30 seconds), and a notification pops up. Changes made in another tab or through the API appear too.
 - **Live changes** tab: a log of what changed while the page has been open. Assets can be searched and filtered by category, city and status.
 - The tables keep refreshing while the agent is thinking, so a change shows as soon as it is saved, before the reply arrives.
@@ -150,6 +144,19 @@ Open <http://localhost:8501>. Interactive API docs are at <http://localhost:8000
 - The sidebar lists all saved chats; click to switch between them or `✕` to delete.
 - The **Tools used** expander shows each tool call with its result (populated after **Approve** / **Cancel**).
 - The chat input is disabled while an **Approve / Cancel** confirmation is pending.
+
+### Deploy
+
+On **Streamlit Community Cloud** the app runs as one program: with `EMBED_API=1`, `ui.py` starts the API inside its own process, on a private address that still needs a token.
+
+1. Push the repository to GitHub.
+2. At <https://share.streamlit.io>, create an app from the repository with `ui.py` as the main file. In **Advanced settings** choose Python 3.12.
+3. In the same place, paste [.streamlit/secrets.example.toml](.streamlit/secrets.example.toml) into **Secrets** and fill in `GROQ_API_KEY` and a long `UI_PASSWORD` there. Never commit real values.
+4. Deploy, open the link and sign in.
+
+Leave `OMNIROUTE_API_KEY` out unless its URL is reachable from the server. Data and conversations live in memory, so they reset when the app sleeps, restarts or is redeployed.
+
+Any other host that keeps a Python process running works the same way: set those values as environment variables and run `streamlit run ui.py --server.address 0.0.0.0 --server.port $PORT --server.headless true`.
 
 ---
 
@@ -329,11 +336,13 @@ agent.py                LLM setup + fallback, system prompt, LangGraph graph, ch
 cli.py                  terminal chat (--verbose prints every tool call and result)
 api.py                  FastAPI server: /chat, /chat/resume, /chat/{id}, /assets, /tables, /health, /docs
 ui.py                   Streamlit UI: chat with saved history, beside live tables of the database
+.streamlit/             UI theme, and a template for the deployed app's secrets
 live_tables.py          finds what changed between two /tables snapshots (used by ui.py)
 eval.py                 runs 16 scenarios on the real model and scores tool choice
-tests/                  41 pytest tests with a scripted fake LLM (graph, API, fallback, live tables)
+tests/                  70 pytest tests with a scripted fake LLM (graph, API, fallback, live tables, access control)
 diagrams/               Mermaid sources and PNGs for the architecture, graph, confirm flow and ER diagram
 requirements.txt        pinned versions
+.env.example            settings template without secrets (copy to .env)
 chat_history.db         local SQLite storing UI conversation history (auto-created, gitignored)
 ```
 
@@ -361,7 +370,7 @@ chat_history.db         local SQLite storing UI conversation history (auto-creat
 
 ## Testing and evaluation
 
-### Unit tests (41)
+### Unit tests (70)
 
 These use a scripted fake LLM, so they need no API key, cost nothing and give the same result every run.
 
@@ -375,6 +384,7 @@ They cover:
 - the API endpoints and their error codes (including `GET /chat/{id}`, `GET /assets` and `GET /tables`)
 - the rate-limit fallback
 - change detection for the live tables
+- access control: token on every data endpoint, sign-in before any data loads, private chats, refusing to run unprotected
 
 ### Evaluation on the real model (16 scenarios)
 
@@ -407,7 +417,7 @@ The eval earned its place. In an early run with a smaller model, the agent answe
 
 **Security**
 
-- **No authentication or roles.** Anyone who can reach the API or UI can approve changes. A real deployment needs login, plus a permission check on `/chat/resume`.
+- **One shared password, no user accounts or roles.** Anyone who signs in can approve changes, and the history does not record who did. A real deployment needs per-user login and permissions on `/chat/resume`.
 
 **Model and provider**
 

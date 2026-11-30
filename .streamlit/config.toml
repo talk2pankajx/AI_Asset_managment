@@ -1,0 +1,33 @@
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"
+
+[theme]
+font = "Archivo:https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&display=swap"
+baseRadius = "small"
+baseFontSize = 15
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#1F3FA8"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#EEF1F5"
+textColor = "#1B2433"
+borderColor = "#CBD3DC"
+
+[theme.light.sidebar]
+backgroundColor = "#DDE3EA"
+secondaryBackgroundColor = "#F3F5F8"
+
+[theme.dark]
+primaryColor = "#4F6FD8"
+backgroundColor = "#1E2836"
+secondaryBackgroundColor = "#2A3647"
+textColor = "#E8EDF3"
+borderColor = "#43526A"
+
+[theme.dark.sidebar]
+backgroundColor = "#172030"
+secondaryBackgroundColor = "#2A3647"
